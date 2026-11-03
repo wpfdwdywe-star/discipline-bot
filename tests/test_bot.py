@@ -788,6 +788,75 @@ def test_top10_concentration_rule():
     assert not partial_ok.vetoes  # 能拿到的部分已经超过 51%，缺的只会更多
 
 
+# ---------- 微信推送 ----------
+
+class FakeReply:
+    def __init__(self, payload, status=200):
+        self.payload, self.status_code = payload, status
+
+    def json(self):
+        if self.payload is None:
+            raise ValueError("不是 JSON")
+        return self.payload
+
+
+PUSH_OK = FakeReply({"code": 200, "msg": "请求成功", "data": "abc"})
+
+
+@pytest.fixture
+def wechat(monkeypatch):
+    """主控台的推送环境：清空面板提醒，不弹 Mac 窗口。返回 config，按需往里填 token。"""
+    cfg = {}
+    monkeypatch.setattr(app.notify, "_recent", {})
+    monkeypatch.setattr(app.notify, "_mac", lambda *a: None)
+    monkeypatch.setattr(app.notify, "_config", lambda: cfg)
+    return cfg
+
+
+def test_pushplus_rejection_shows_up_in_log_and_panel(wechat, monkeypatch, capsys):
+    wechat["pushplus_token"] = "BAD"
+    # PushPlus token 不对时 HTTP 照样是 200，只有返回里的 code 是 903（2026-11-03 实测）
+    monkeypatch.setattr(app.notify.requests, "post",
+                        lambda url, **kw: FakeReply({"code": 903, "data": "无效的用户token", "msg": "用户令牌不正确"}))
+    app.notify.push("☀️ 纪律机器人在岗", "今天在岗")
+    warn = app.notify.recent()[0]
+    assert warn["title"] == "⚠️ 微信推送失败" and warn["level"] == "warn"
+    assert "「☀️ 纪律机器人在岗」" in warn["body"] and "903 用户令牌不正确" in warn["body"]
+    assert app.notify.recent()[1]["title"] == "☀️ 纪律机器人在岗"                 # 原提醒照样留在面板
+    assert "[推送失败] main PushPlus" in capsys.readouterr().out
+
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: FakeReply(None, 502))
+    app.notify.push("📊 收盘简报", "…")
+    assert "HTTP 502" in app.notify.recent()[0]["body"]                         # 网关报错回的是网页
+
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: PUSH_OK)
+    app.notify.push("🟢 可以买回", "…")
+    assert app.notify.recent()[0]["title"] == "🟢 可以买回"                       # 发成功了不多提示
+
+
+def test_push_failure_hides_serverchan_key_and_still_tries_every_channel(wechat, monkeypatch):
+    wechat.update(pushplus_token="T", serverchan_key="SCTSECRET")
+    urls = []
+
+    def down(url, **kw):
+        urls.append(url)
+        raise app.notify.requests.ConnectionError(f"Max retries exceeded with url: {url}")
+
+    monkeypatch.setattr(app.notify.requests, "post", down)
+    app.notify.push("🔴 立即清仓", "…", "critical")
+    assert len(urls) == 2                                                       # PushPlus 挂了照样试 Server酱
+    warns = [a["body"] for a in app.notify.recent() if a["title"] == "⚠️ 微信推送失败"]
+    assert len(warns) == 2 and not any("SCTSECRET" in w for w in warns)
+    assert any("Server酱" in w and "***" in w for w in warns)
+
+    # Server酱 key 不对：HTTP 400 + code 40001（2026-11-03 实测）
+    wechat.pop("pushplus_token")
+    monkeypatch.setattr(app.notify.requests, "post",
+                        lambda url, **kw: FakeReply({"code": 40001, "message": "[AUTH]错误的Key"}, 400))
+    app.notify.push("🔴 立即清仓", "…", "critical")
+    assert "40001 [AUTH]错误的Key" in app.notify.recent()[0]["body"]
+
+
 # ---------- 分控台 ----------
 import base64  # noqa: E402
 
@@ -866,7 +935,7 @@ def test_passwords_stored_hashed_only(multi):
 def test_friend_alerts_go_to_friend_wechat_only(multi, monkeypatch):
     c, friend, auth = multi
     sent = []
-    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append(kw["json"]["token"]))
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append(kw["json"]["token"]) or PUSH_OK)
     fa = auth(friend["id"], friend["password"])
     c.post("/api/test-alert", headers=fa)
     assert sent == []                                                            # 朋友还没填 token：谁都不发
@@ -882,7 +951,7 @@ def test_friend_alerts_go_to_friend_wechat_only(multi, monkeypatch):
 def test_feedback_reaches_admin(multi, monkeypatch):
     c, friend, auth = multi
     sent = []
-    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append(kw["json"]))
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append(kw["json"]) or PUSH_OK)
     fa = auth(friend["id"], friend["password"])
     assert c.post("/api/feedback", json={"text": "回补区 3% 有点窄"}, headers=fa).get_json()["ok"]
     fb = c.get("/api/admin/tenants", headers=auth("x", "main-pass")).get_json()["feedback"]
@@ -908,7 +977,7 @@ def test_rate_guard_rules():
 def test_rate_limit_popup_and_admin_notified_once(multi, monkeypatch):
     c, friend, auth = multi
     sent = []
-    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append(kw["json"]["title"]))
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append(kw["json"]["title"]) or PUSH_OK)
     fa = auth(friend["id"], friend["password"])
     codes = [c.post("/api/feedback", json={"text": f"刷{i}"}, headers=fa).status_code for i in range(20)]
     assert 429 in codes
