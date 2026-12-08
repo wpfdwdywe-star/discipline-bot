@@ -152,14 +152,24 @@
     </section>
   </div>
 
-  <section class="card" id="tokenCard" style="display:none">
-    <h2>微信提醒设置</h2>
-    <p class="muted">清仓信号、催卖、收盘简报会推送到你自己的微信。打开 <a href="https://www.pushplus.plus" target="_blank">pushplus.plus</a>
-      微信扫码登录 → 关注公众号 → 在"一对一推送"页面复制 token 填到这里。<b id="tokenState"></b></p>
+  <section class="card" id="tokenCard">
+    <h2>手机提醒设置</h2>
+    <p class="muted">清仓信号、催卖、收盘简报会推送到你自己的手机。<b>iPhone 用 Bark</b>（免费，不用注册）：App Store 搜「Bark」装上，
+      第一次打开时弹出的通知权限都点「允许」→ 首页有几条示例网址，点一条复制 → 整条粘贴到这里保存 → 点「测试强提醒」，手机应该会响。
+      填了 Bark 就只推到 Bark，不再走微信。<b id="barkState"></b></p>
     <div class="row">
-      <input id="token" placeholder="PushPlus token" style="width:300px">
-      <button class="primary" onclick="saveToken()">保存</button>
-      <button onclick="post('/api/test-alert').then(()=>toast('已发测试消息，看看微信收到没'))">发一条测试</button>
+      <input id="barkKey" placeholder="粘贴 Bark 的网址（https://api.day.app/ 开头）" style="width:300px">
+      <button class="primary" onclick="saveBark()">保存</button>
+      <button onclick="post('/api/test-alert').then(()=>toast('已发出测试强提醒，看看手机响没响'))">测试强提醒</button>
+    </div>
+    <div id="ppRow">
+      <p class="muted">微信推送（PushPlus）：打开 <a href="https://www.pushplus.plus" target="_blank">pushplus.plus</a>
+        微信扫码登录 → 关注公众号 → 在"一对一推送"页面复制 token 填到这里。注意：2026-12 起机器人的服务器连不上 PushPlus，
+        微信暂时收不到，iPhone 请用上面的 Bark。<b id="tokenState"></b></p>
+      <div class="row">
+        <input id="token" placeholder="PushPlus token" style="width:300px">
+        <button class="primary" onclick="saveToken()">保存</button>
+      </div>
     </div>
   </section>
 
@@ -204,6 +214,7 @@
 <div id="ppModal">
   <div class="box">
     <h2>开通微信提醒 <span class="free">免费</span></h2>
+    <p class="muted"><b>iPhone 用户直接点「关闭」</b>，到页面上的「手机提醒设置」里填 Bark 更省事：2026-12 起机器人的服务器连不上 PushPlus，微信暂时收不到。</p>
     <p>纪律机器人用 <b>PushPlus</b> 把提醒推送到你的微信。PushPlus 是免费的微信推送服务，<b>不用花钱</b>，微信扫个码就能开通。</p>
     <p class="muted">开通后，清仓信号、催卖、收盘简报都会直接发到微信，不用一直开着这个网页。不开通的话，提醒只能在这个页面里看到，很容易错过。</p>
     <ol>
@@ -256,13 +267,15 @@ async function refresh() {
   $('clock').textContent = `北京时间 ${s.now}` + (s.trading_day === false ? ' · 今天休市' : '');
   const friend = s.role === 'friend';
   $('who').style.display = 'inline'; $('who').textContent = friend ? `分控台 · ${s.account}` : '主控台';
-  $('tokenCard').style.display = friend ? 'block' : 'none';
+  $('ppRow').style.display = friend ? 'block' : 'none';  // 主控台的微信 token 在 config.json 里，不在面板改
   $('feedbackCard').style.display = friend ? 'block' : 'none';
-  $('tokenState').textContent = s.has_token ? '（已设置）' : '（还没设置，现在提醒只能在这个页面看到）';
+  $('barkState').textContent = s.has_bark ? '（已设置）' : '（还没设置）';
+  $('barkState').style.color = s.has_bark ? 'var(--green)' : 'var(--red)';
+  $('tokenState').textContent = s.has_token ? '（已设置）' : '（还没设置）';
   $('tokenState').style.color = s.has_token ? 'var(--green)' : 'var(--red)';
   if (!friend && $('adminCard').style.display === 'none') { $('adminCard').style.display = 'block'; loadTenants(); }
-  // 分控台每次打开页面提醒一次开通微信推送，直到点"已开通"（或已经填了 token）
-  if (friend && !s.has_token && !s.pushplus_ack && !pushplusPrompted) {
+  // 分控台每次打开页面提醒一次开通微信推送，直到点"已开通"（或已经填了 token / Bark）
+  if (friend && !s.has_token && !s.has_bark && !s.pushplus_ack && !pushplusPrompted) {
     pushplusPrompted = true;
     $('ppModal').style.display = 'flex';
   }
@@ -461,7 +474,7 @@ async function loadTenants() {
     const r = await api('/api/admin/tenants');
     $('tnList').innerHTML = r.tenants.map(t => `
       <tr>
-        <td>${esc(t.name)} <div class="muted">账号 ${t.id} · ${t.created} 创建${t.has_token ? '' : ' · 未设微信'}</div></td>
+        <td>${esc(t.name)} <div class="muted">账号 ${t.id} · ${t.created} 创建${t.has_token || t.has_bark ? '' : ' · 未设推送'}</div></td>
         <td><span class="badge ${t.enabled ? 's-持有' : 's-待卖出'}">${t.enabled ? '使用中' : '已停用'}</span></td>
         <td class="muted">${t.last_seen || '从没登录'}</td>
         <td class="num">${t.holdings} 只</td>
@@ -485,7 +498,7 @@ function showCredentials(name, id, password) {
   $('tnNew').style.display = 'block';
   $('tnNew').textContent = `把下面这段发给「${name}」（密码只显示这一次）：\n\n` +
     `纪律机器人分控台\n网址：${location.origin}\n用户名：${id}\n密码：${password}\n\n` +
-    `登录后先在「微信提醒设置」里填自己的 PushPlus token。`;
+    `登录后先在「手机提醒设置」里填推送：iPhone 填 Bark 的网址。`;
 }
 
 async function createTenant() {
@@ -515,6 +528,14 @@ async function ackPushplus() {
     closePushplus();
     toast(token ? '已保存，点「发一条测试」看看微信收到没' : '好的，以后不再弹出。token 可以在「微信提醒设置」里填');
     refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function saveBark() {
+  const v = $('barkKey').value.trim();
+  try {
+    await post('/api/settings', {bark_key: v}); $('barkKey').value = '';
+    toast(v ? '已保存，点「测试强提醒」看看手机响没响' : '已清掉 Bark，改回微信推送'); refresh();
   } catch (e) { toast(e.message); }
 }
 
