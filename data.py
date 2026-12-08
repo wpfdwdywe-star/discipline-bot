@@ -97,6 +97,13 @@ def _sina_symbol(code: str) -> str:
     return "sz" + code
 
 
+def _tx_symbol(code: str) -> str:
+    """腾讯用的代码：6 位代码补交易所前缀，已经带前缀的（指数 sh000300 这种）原样用。
+    指数不能去掉前缀再补：sh000300 会变成 sz000300（没这只票，2026-12-08 收盘简报的沪深300因此停在前一天），
+    sh000001 上证指数会变成 sz000001 平安银行。"""
+    return code if code[:2] in ("sh", "sz", "bj") else _sina_symbol(code)
+
+
 # ---------------- 日K ----------------
 # 2026-12-07 发现：服务器连不上 stock.finance.sina.com.cn 和 quotes.sina.cn（TCP 连接直接卡住），东财也一连就断。
 # AKShare 的 stock_zh_a_daily 取完日K还要去 stock.finance.sina.com.cn 拿流通股本，于是整条新浪路卡死：
@@ -128,8 +135,8 @@ def _daily_sina(code: str, start: str, end: str) -> pd.DataFrame:
 
 
 def _tencent_kline(code: str, count: int, fq: str = "") -> list:
-    """腾讯日K原始行。fq="" 不复权，"qfq" 前复权。"""
-    sym = _sina_symbol(code)
+    """腾讯日K原始行。fq="" 不复权，"qfq" 前复权。code 是 6 位代码或带前缀的代码。"""
+    sym = _tx_symbol(code)
     r = requests.get(f"{TX_BASE}/fqkline/get?param={sym},day,,,{count},{fq}", timeout=REQUEST_TIMEOUT, headers=TX_HEADERS)
     r.raise_for_status()
     d = r.json()["data"][sym]
@@ -191,12 +198,13 @@ def daily_bars(code: str, days: int = 200) -> pd.DataFrame:
 
 
 def _today_bar_tencent(sina_symbol: str) -> dict | None:
-    """腾讯：今天的日K（开高低收量）+ 分钟线累计成交额。分钟线要走到 15:00 才算收完。"""
-    code, d = sina_symbol[2:], today()
-    m = _minutes_tencent(code, d)
+    """腾讯：今天的日K（开高低收量）+ 分钟线累计成交额。分钟线要走到 15:00 才算收完。
+    带着前缀去查：指数和个股的 6 位代码会重号（见 _tx_symbol）。"""
+    d = today()
+    m = _minutes_tencent(sina_symbol, d)
     if m.empty or not str(m["time"].iloc[-1]).startswith(d) or str(m["time"].iloc[-1])[11:16] < "15:00":
         return None
-    day = parse_tencent_daily(_tencent_kline(code, 3))
+    day = parse_tencent_daily(_tencent_kline(sina_symbol, 3))
     day = day[day["date"] == d]
     if day.empty:
         return None
@@ -299,7 +307,7 @@ def parse_tencent_minutes(lines: list, date: str) -> pd.DataFrame:
 
 
 def _minutes_tencent(code: str, d: str) -> pd.DataFrame:
-    sym = _sina_symbol(code)
+    sym = _tx_symbol(code)
     r = requests.get(f"{TX_BASE}/minute/query?code={sym}", timeout=REQUEST_TIMEOUT, headers=TX_HEADERS)
     r.raise_for_status()
     x = r.json()["data"][sym]["data"]

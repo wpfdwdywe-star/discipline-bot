@@ -179,12 +179,13 @@ def state():
     except Exception:
         trading = None
     tid = store.tenant()
+    push_cfg = notify.settings()
     return ok(
         now=f"{now:%Y-%m-%d %H:%M:%S}", trading_day=trading,
         role="main" if tid == store.MAIN else "friend", account=tenants.name(tid),
-        has_token=bool(config().get("pushplus_token") if tid == store.MAIN
-                       else tenants.settings(tid).get("pushplus_token")),
-        pushplus_ack=tid == store.MAIN or bool(tenants.settings(tid).get("pushplus_ack")),
+        has_token=bool(push_cfg.get("pushplus_token")),
+        has_bark=bool(notify.bark_target(push_cfg.get("bark_key", ""))),
+        pushplus_ack=tid == store.MAIN or bool(push_cfg.get("pushplus_ack")),
         holdings=core.holdings(),
         alerts=notify.recent()[:20],
         events=list(reversed(store.events()))[:40],
@@ -220,10 +221,9 @@ def admin_action(tid, action):
     return ok()
 
 
-# ---------------- 分控台：设置和意见 ----------------
+# ---------------- 推送设置（主控台、分控台各填各的）和分控台意见 ----------------
 
 @app.post("/api/settings")
-@friend_only
 def save_settings():
     """只改传了的项：单独点"已开通"不会把已经填好的 token 清掉。"""
     j, values = request.json or {}, {}
@@ -231,6 +231,10 @@ def save_settings():
         values["pushplus_token"] = j["pushplus_token"].strip()
     if j.get("pushplus_ack"):
         values["pushplus_ack"] = True
+    if "bark_key" in j:
+        values["bark_key"] = str(j["bark_key"] or "").strip()  # 填空 = 不用 Bark，回到微信推送
+        if values["bark_key"] and not notify.bark_target(values["bark_key"]):
+            raise Refused("认不出这个 Bark 地址：打开 Bark App，把首页的示例网址整条复制过来（https://api.day.app/ 开头）")
     tenants.save_settings(store.tenant(), values)
     return ok()
 
@@ -338,7 +342,7 @@ def report():
 @app.post("/api/test-alert")
 def test_alert():
     notify.push("🔴 测试强提醒", "这是一条测试。真正触发清仓时就是这样提醒你：\n"
-                "微信推送；在 Mac 上运行时还有不点掉不会消失的弹窗、警报声和语音。", "critical")
+                "手机推送（Bark 用重要警告，静音也会响）；在 Mac 上运行时还有不点掉不会消失的弹窗、警报声和语音。", "critical")
     return ok()
 
 

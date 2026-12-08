@@ -132,21 +132,27 @@ def overview() -> list[dict]:
                     "last_seen": t.get("last_seen", ""), "holdings": n,
                     "feedback": sum(f["tenant"] == tid for f in fb),
                     "rate_limited": t.get("rate_limited", 0), "last_rate_limited": t.get("last_rate_limited", ""),
-                    "has_token": bool(settings(tid).get("pushplus_token"))})
+                    "has_token": bool(settings(tid).get("pushplus_token")),
+                    "has_bark": bool(settings(tid).get("bark_key"))})
     return out
 
 
-# ---- 分控台自己的设置（微信推送 token） ----
+# ---- 每个账号在面板里填的推送设置（Bark key、微信推送 token） ----
+
+def _settings_file(tid: str):
+    """分控台的在 tenants/<账号>/ 下；主控台的在自己的数据目录里，和 state.json 放一起。"""
+    return (store.ROOT if tid == store.MAIN else store.ROOT / "tenants" / tid) / "settings.json"
+
 
 def settings(tid: str) -> dict:
-    f = store.ROOT / "tenants" / tid / "settings.json"
+    f = _settings_file(tid)
     return json.loads(f.read_text()) if f.exists() else {}
 
 
 def save_settings(tid: str, values: dict) -> None:
-    d = store.ROOT / "tenants" / tid
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "settings.json").write_text(json.dumps({**settings(tid), **values}, ensure_ascii=False))
+    f = _settings_file(tid)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({**settings(tid), **values}, ensure_ascii=False))
 
 
 # ---- 意见反馈 ----

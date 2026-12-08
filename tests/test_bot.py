@@ -806,9 +806,10 @@ PUSH_OK = FakeReply({"code": 200, "msg": "请求成功", "data": "abc"})
 
 
 @pytest.fixture
-def wechat(monkeypatch):
-    """主控台的推送环境：清空面板提醒，不弹 Mac 窗口。返回 config，按需往里填 token。"""
+def wechat(monkeypatch, tmp_path):
+    """主控台的推送环境：清空面板提醒，不弹 Mac 窗口，面板设置读临时目录。返回 config，按需往里填 token。"""
     cfg = {}
+    monkeypatch.setattr(store, "ROOT", tmp_path)
     monkeypatch.setattr(app.notify, "_recent", {})
     monkeypatch.setattr(app.notify, "_mac", lambda *a: None)
     monkeypatch.setattr(app.notify, "_config", lambda: cfg)
@@ -857,6 +858,51 @@ def test_push_failure_hides_serverchan_key_and_still_tries_every_channel(wechat,
                         lambda url, **kw: FakeReply({"code": 40001, "message": "[AUTH]错误的Key"}, 400))
     app.notify.push("🔴 立即清仓", "…", "critical")
     assert "40001 [AUTH]错误的Key" in app.notify.recent()[0]["body"]
+
+
+BARK_OK = FakeReply({"code": 200, "message": "success", "timestamp": 1796724909})
+
+
+def test_bark_replaces_wechat_once_set(wechat, monkeypatch):
+    wechat.update(pushplus_token="T", bark_key="https://api.day.app/TestKey123/这里改成你自己的推送内容")
+    sent = []
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append((url, kw["json"])) or BARK_OK)
+    app.notify.push("🔴 立即清仓", "跌破止损位", "critical")
+    app.notify.push("📊 收盘简报", "…", "warn")
+    app.notify.push("☀️ 纪律机器人在岗", "…")
+    assert [u for u, _ in sent] == ["https://api.day.app/push"] * 3            # 填了 Bark 就不再去连 PushPlus
+    assert sent[0][1] == {"device_key": "TestKey123", "title": "🔴 立即清仓", "body": "跌破止损位",
+                          "level": "critical", "group": "纪律机器人"}           # 强提醒用重要警告：静音也响
+    assert [j["level"] for _, j in sent[1:]] == ["timeSensitive", "active"]
+    assert app.notify.recent()[0]["title"] == "☀️ 纪律机器人在岗"                 # 发成功了不多提示
+
+    sent.clear()
+    app.notify.push("📊 收盘简报", "持仓" * 3000, "warn")                         # 苹果推送一条最多 4KB
+    body = sent[0][1]["body"]
+    assert len(body.encode()) < 3100 and body.endswith("全文在纪律机器人面板里）")
+    assert app.notify.recent()[0]["body"] == "持仓" * 3000                        # 面板里是全文
+
+
+def test_bark_failure_shows_up_without_leaking_key(wechat, monkeypatch, capsys):
+    wechat["bark_key"] = "TestKey123"
+    # key 不对：HTTP 400，报错里带着 key（2026-12-08 实测）
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: FakeReply(
+        {"code": 400, "message": "failed to get device token: failed to get [TestKey123] device token from database",
+         "timestamp": 1796724909}, 400))
+    app.notify.push("🔴 立即清仓", "…", "critical")
+    warn = app.notify.recent()[0]
+    assert warn["title"] == "⚠️ 手机推送失败" and "400 failed to get device token" in warn["body"]
+    assert "TestKey123" not in warn["body"] and "TestKey123" not in capsys.readouterr().out
+    assert app.notify.recent()[1]["title"] == "🔴 立即清仓"                      # 原提醒照样留在面板
+
+
+def test_bark_key_accepts_the_copied_url_or_bare_key():
+    t = app.notify.bark_target
+    assert t("TestKey123") == ("https://api.day.app", "TestKey123")
+    assert t(" https://api.day.app/TestKey123/这里改成你自己的推送内容 ") == ("https://api.day.app", "TestKey123")
+    assert t("api.day.app/TestKey123") == ("https://api.day.app", "TestKey123")
+    assert t("https://bark.example.com:8080/TestKey123/") == ("https://bark.example.com:8080", "TestKey123")
+    assert all(t(x) is None for x in ["", "   ", "https://api.day.app/", "不是 key", "ftp://x/TestKey123", "abc"])
 
 
 # ---------- 分控台 ----------
@@ -1030,6 +1076,32 @@ def test_pushplus_prompt_ack_persists_and_keeps_token(multi):
     st = c.get("/api/state", headers=fa).get_json()
     assert st["pushplus_ack"] is True and st["has_token"] is True             # token 没被清掉
     assert c.get("/api/state", headers=auth("x", "main-pass")).get_json()["pushplus_ack"] is True  # 主控台永不弹
+
+
+def test_main_and_friend_each_fill_their_own_bark(multi, monkeypatch):
+    c, friend, auth = multi
+    sent = []
+    monkeypatch.setattr(app.notify.requests, "post", lambda url, **kw: sent.append((url, kw["json"])) or BARK_OK)
+    ma, fa = auth("x", "main-pass"), auth(friend["id"], friend["password"])
+    r = c.post("/api/settings", json={"bark_key": "不是网址"}, headers=ma)
+    assert r.status_code == 400 and "Bark" in r.get_json()["error"]               # 填错了当场说
+    assert c.post("/api/settings", json={"bark_key": "https://api.day.app/MainKey001/内容"}, headers=ma).get_json()["ok"]
+    assert c.get("/api/state", headers=ma).get_json()["has_bark"] is True
+    assert c.get("/api/state", headers=fa).get_json()["has_bark"] is False       # 各填各的
+    c.post("/api/test-alert", headers=ma)
+    url, j = sent[-1]
+    assert url == "https://api.day.app/push" and j["device_key"] == "MainKey001" and j["level"] == "critical"
+    assert json.loads(app.notify.CONFIG.read_text()) == {"password": "main-pass", "pushplus_token": "MAIN-TOKEN"}  # config.json 不动
+
+    c.post("/api/settings", json={"bark_key": "FriendKey01"}, headers=fa)
+    c.post("/api/test-alert", headers=fa)
+    assert sent[-1][1]["device_key"] == "FriendKey01"
+    assert [t["has_bark"] for t in tenants.overview()] == [True]
+
+    c.post("/api/settings", json={"bark_key": ""}, headers=ma)                    # 清掉：主控台回到微信推送
+    c.post("/api/test-alert", headers=ma)
+    url, j = sent[-1]
+    assert url == "https://www.pushplus.plus/send" and j["token"] == "MAIN-TOKEN"
 
 
 

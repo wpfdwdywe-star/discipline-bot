@@ -90,6 +90,38 @@ def test_today_bar_needs_the_full_day(monkeypatch):
     assert data.today_bar_from_minutes("sh600000") is None
 
 
+def test_index_today_bar_keeps_exchange_prefix(monkeypatch):
+    """2026-12-08：腾讯这条路把 sh000300 去掉前缀再补，查成了 sz000300（没这只票），收盘简报的沪深300停在前一天。"""
+    at(monkeypatch, "2026-12-08 15:35:00")
+    asked = []
+
+    class Resp:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kw):  # 2026-12-08 腾讯沪深300的真实数据（分时只留首尾两行）
+        asked.append(url)
+        if "minute/query" in url:
+            return Resp({"data": {"sh000300": {"data": {"date": "20261208", "data": [
+                "0930 3994.35 1209694 2503409604.00", "1500 4013.84 174472626 397348678083.20"]}}}})
+        return Resp({"data": {"sh000300": {"day": [
+            ["2026-12-07", "3994.770", "3994.110", "4007.480", "3968.620", "176212158.000"],
+            ["2026-12-08", "3994.350", "4013.840", "4025.920", "3969.470", "174472626.000"]]}}})
+    monkeypatch.setattr(data.requests, "get", fake_get)
+    monkeypatch.setattr(data, "_today_bar_sina", lambda s: pytest.fail("腾讯拿到了就不该再试新浪分钟线"))
+    bar = data.today_bar_from_minutes("sh000300")
+    assert bar["date"] == "2026-12-08" and bar["close"] == 4013.84
+    assert bar["volume"] == 17447262600 and abs(bar["amount"] - 397348678083.2) < 1  # 新浪收盘后的日K也是这个量
+    assert len(asked) == 2 and all("sh000300" in u for u in asked)
+    assert data._tx_symbol("000001") == "sz000001" and data._tx_symbol("sh000001") == "sh000001"
+
+
 def test_today_minutes_uses_fresh_tencent_without_trying_others(monkeypatch):
     at(monkeypatch, "2026-12-07 14:40:30")
     monkeypatch.setattr(data, "_minutes_tencent", lambda code, d: data.parse_tencent_minutes(

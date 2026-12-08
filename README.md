@@ -5,7 +5,7 @@
 大多数人亏钱不是因为看错，而是因为不守自己定的规矩：跌破止损位舍不得卖，把止损位越挪越低，卖飞了又忍不住追高。这个机器人替你盯 A 股持仓，到点就提醒，并且**不让你给自己找借口**。
 
 - 不碰你的证券账户，不下单，只盯盘、提醒、记账
-- 提醒推送到**微信**（通过 [PushPlus](https://www.pushplus.plus)），也有网页面板，手机电脑都能看
+- 提醒推送到手机：iPhone 可以用 **Bark**（App Store 免费下载，强提醒静音也会响），也可以推到**微信**（通过 [PushPlus](https://www.pushplus.plus)）；另有网页面板，手机电脑都能看
 - 每次违反纪律都记下来，月底出报告，用数据告诉你"临时改主意"到底是帮了你还是坑了你
 
 > ⚠️ **免责声明**：本项目是纪律辅助工具，不是投资建议。规则、提醒和"看法"都基于公开数据的固定规则计算，可能出错、可能延迟。数据来自免费公开接口，不保证准确和及时。任何交易决定和盈亏由你自己负责。
@@ -79,6 +79,8 @@
 
 需要 **Python 3.10+** 和一个 **PushPlus token**：打开 [pushplus.plus](https://www.pushplus.plus)，微信扫码登录，关注公众号，在"一对一推送"页面复制 token。
 
+用 iPhone 的话可以改用 **Bark**：App Store 搜「Bark」装上（免费，不用注册），机器人装好后在面板「手机提醒设置」里粘贴 Bark 首页的示例网址，再点「测试强提醒」。填了 Bark 就只推 Bark，不再走微信：有的服务器连不上 PushPlus 和 Server酱（2026-12 实测）。
+
 ### 方式一：云服务器（推荐）
 
 放在服务器上，你关不掉它，才能真正监督你。支持 Ubuntu 22.04+ / Debian 12+。
@@ -124,6 +126,7 @@ python scripts/setup_wakeup.py --key 你的key --url https://你的面板地址/
 {
   "pushplus_token": "PushPlus 的 token",
   "serverchan_key": "可选，Server酱 的 SendKey",
+  "bark_key": "可选，Bark 的网址或 key（面板里也能填，面板里填的优先）",
   "password": "网页面板密码（对外开放时必填）",
   "host": "0.0.0.0",
   "port": 8765
@@ -152,7 +155,7 @@ python scripts/setup_wakeup.py --key 你的key --url https://你的面板地址/
 | `data.py` | 行情和财报数据：日K 新浪→腾讯→东方财富；分钟线 腾讯→新浪→东方财富；财报 东方财富数据中心→同花顺（连不上几秒内跳过），都拿不到就用旧缓存 |
 | `core.py` | 持仓管理、定时检查、调度器 |
 | `store.py` | 持仓状态、事件日志、防篡改封条 |
-| `notify.py` | 微信推送、Mac 系统提醒 |
+| `notify.py` | 手机推送（Bark；PushPlus、Server酱 推到微信）、Mac 系统提醒 |
 | `app.py` + `ui.html` | 网页面板 |
 | `bot.py` | 命令行（可选） |
 | `install.sh` | 服务器一键安装 |
