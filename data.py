@@ -3,6 +3,7 @@ import datetime as dt
 import email.utils
 import json
 import os
+import socket
 import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -66,6 +67,28 @@ def _retry(fn, tries=3, wait=3):
             time.sleep(wait)
 
 
+def _host_reachable(host: str, port: int = 443, timeout: float = 3.0, budget: float = 6.0) -> bool:
+    """先探一下能不能连上。连不上的源（比如服务器到同花顺）解析出十几个地址，urllib3 会每个等 20 秒、
+    再重试 3 遍，一次取数要挂将近 10 分钟，还一直占着全局锁（2026-12-08 实测，一次录入卡了 9 分多钟）。"""
+    start = time.monotonic()
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for family, kind, proto, _, addr in infos:
+        left = budget - (time.monotonic() - start)
+        if left <= 0:
+            break
+        try:
+            with socket.socket(family, kind, proto) as s:
+                s.settimeout(min(timeout, left))
+                s.connect(addr)
+                return True
+        except OSError:
+            continue  # IPv6 没路由会立刻失败，不占预算，接着试下一个地址
+    return False
+
+
 def _sina_symbol(code: str) -> str:
     if code.startswith(("6", "9")):
         return "sh" + code
@@ -74,37 +97,117 @@ def _sina_symbol(code: str) -> str:
     return "sz" + code
 
 
-def daily_bars(code: str, days: int = 200) -> pd.DataFrame:
-    """不复权日K（价格和你在软件里看到的一致）。"""
-    end = now().strftime("%Y%m%d")
-    start = (now() - dt.timedelta(days=days * 1.6)).strftime("%Y%m%d")
-    # 新浪优先：从海外服务器访问东方财富经常被断开
-    try:
-        df = _retry(lambda: ak.stock_zh_a_daily(symbol=_sina_symbol(code), start_date=start, end_date=end, adjust=""))
-    except Exception:
-        df = _retry(lambda: ak.stock_zh_a_hist(symbol=code, period="daily", start_date=start, end_date=end, adjust=""))
-        df = df.rename(columns={"日期": "date", "开盘": "open", "收盘": "close", "最高": "high",
-                                "最低": "low", "成交量": "volume", "成交额": "amount"})
-        df["volume"] = df["volume"].astype(float) * 100  # 东财单位是手，统一成股（和新浪、分钟线一致）
-    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-    df = df[["date", "open", "high", "low", "close", "volume", "amount"]]
-    df[["open", "high", "low", "close", "volume", "amount"]] = df[["open", "high", "low", "close", "volume", "amount"]].astype(float)
-    return _with_today_bar(df.sort_values("date"), _sina_symbol(code)).tail(days).reset_index(drop=True)
-
-
+# ---------------- 日K ----------------
+# 2026-12-07 发现：服务器连不上 stock.finance.sina.com.cn 和 quotes.sina.cn（TCP 连接直接卡住），东财也一连就断。
+# AKShare 的 stock_zh_a_daily 取完日K还要去 stock.finance.sina.com.cn 拿流通股本，于是整条新浪路卡死：
+# 取不到日K、录不了持仓；分钟线也全挂，14:40 检查会把“取不到数据”当成停牌，一直观察、不出清仓信号。
+# 现在：日K自己取新浪的K线文件（finance.sina.com.cn 能连），腾讯兜底，东财最后；分钟线腾讯优先。
+TX_BASE = "https://web.ifzq.gtimg.cn/appstock/app"
+TX_HEADERS = {"User-Agent": "Mozilla/5.0"}
+DAILY_COLS = ["date", "open", "high", "low", "close", "volume", "amount"]
 BAR_COLS = ["open", "high", "low", "close", "volume", "amount"]
 
 
-def today_bar_from_minutes(sina_symbol: str) -> dict | None:
-    """收盘后用当天分钟线合成今天的日K。新浪日K要到 16:30 左右才更新，分钟线 15:00 那根收盘后马上就有。
+def _ymd(s: str) -> str:
+    """'20261207' → '2026-12-07'。"""
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
 
-    只有拿到完整的一天（最后一根是 15:00）才返回，盘中不合成半截K线。实测和官方日K一致。
+
+def _daily_sina(code: str, start: str, end: str) -> pd.DataFrame:
+    """新浪日K（不复权，volume 单位股）。只取K线文件本身，不像 AKShare 那样再去拿流通股本（那个域名连不上）。"""
+    from akshare.stock.cons import hk_js_decode, zh_sina_a_stock_hist_url
+    import py_mini_racer
+
+    r = requests.get(zh_sina_a_stock_hist_url.format(_sina_symbol(code)), timeout=REQUEST_TIMEOUT)
+    r.raise_for_status()
+    js = py_mini_racer.MiniRacer()
+    js.eval(hk_js_decode)
+    df = pd.DataFrame(js.call("d", r.text.split("=")[1].split(";")[0].replace('"', "")))
+    df["date"] = df["date"].astype(str).str[:10]
+    return df[(df["date"] >= _ymd(start)) & (df["date"] <= _ymd(end))][DAILY_COLS]
+
+
+def _tencent_kline(code: str, count: int, fq: str = "") -> list:
+    """腾讯日K原始行。fq="" 不复权，"qfq" 前复权。"""
+    sym = _sina_symbol(code)
+    r = requests.get(f"{TX_BASE}/fqkline/get?param={sym},day,,,{count},{fq}", timeout=REQUEST_TIMEOUT, headers=TX_HEADERS)
+    r.raise_for_status()
+    d = r.json()["data"][sym]
+    return d.get(f"{fq}day") or d.get("day") or []
+
+
+def parse_tencent_daily(rows: list) -> pd.DataFrame:
+    """腾讯日K行 [日期, 开, 收, 高, 低, 量(手), ...] → 统一列，volume 换成股。
+
+    腾讯日K不带成交额，amount 留空：日K的 amount 机器人没用到（分时均价用的是分钟线的成交额）。
     """
-    d = today()
-    try:
-        m = _retry(lambda: ak.stock_zh_a_minute(symbol=sina_symbol, period="1", adjust=""))
-    except Exception:
+    df = pd.DataFrame([r[:6] for r in rows], columns=["date", "open", "close", "high", "low", "volume"])
+    df[["open", "close", "high", "low", "volume"]] = df[["open", "close", "high", "low", "volume"]].astype(float)
+    df["volume"] = df["volume"] * 100
+    df["amount"] = float("nan")
+    return df[DAILY_COLS]
+
+
+def _daily_tencent(code: str, start: str, end: str) -> pd.DataFrame:
+    days = (dt.date.fromisoformat(_ymd(end)) - dt.date.fromisoformat(_ymd(start))).days
+    df = parse_tencent_daily(_tencent_kline(code, min(640, days + 10)))
+    return df[(df["date"] >= _ymd(start)) & (df["date"] <= _ymd(end))]
+
+
+def _daily_em(code: str, start: str, end: str) -> pd.DataFrame:
+    df = ak.stock_zh_a_hist(symbol=code, period="daily", start_date=start, end_date=end, adjust="")
+    df = df.rename(columns={"日期": "date", "开盘": "open", "收盘": "close", "最高": "high",
+                            "最低": "low", "成交量": "volume", "成交额": "amount"})
+    df["volume"] = df["volume"].astype(float) * 100  # 东财单位是手，统一成股（和新浪、分钟线一致）
+    return df
+
+
+def daily_bars(code: str, days: int = 200) -> pd.DataFrame:
+    """不复权日K（价格和你在软件里看到的一致）。新浪 → 腾讯 → 东财，谁先拿到用谁。
+
+    盘中（15:01 前）不带今天那根：腾讯、东财盘中会给半截K线，这里统一去掉，和新浪的行为一致。
+    """
+    end = now().strftime("%Y%m%d")
+    start = (now() - dt.timedelta(days=days * 1.6)).strftime("%Y%m%d")
+    df, last_error = None, None
+    for source in (_daily_sina, _daily_tencent, _daily_em):
+        try:
+            df = _retry(lambda: source(code, start, end), tries=2, wait=2)
+            if not df.empty:
+                break
+        except Exception as e:
+            last_error = e
+    if df is None or df.empty:
+        if last_error:
+            raise last_error
+        return pd.DataFrame(columns=DAILY_COLS)
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+    df = df[DAILY_COLS]
+    df[BAR_COLS] = df[BAR_COLS].astype(float)
+    if now().time() < dt.time(15, 1):
+        df = df[df["date"] < today()]
+    return _with_today_bar(df.sort_values("date"), _sina_symbol(code)).tail(days).reset_index(drop=True)
+
+
+def _today_bar_tencent(sina_symbol: str) -> dict | None:
+    """腾讯：今天的日K（开高低收量）+ 分钟线累计成交额。分钟线要走到 15:00 才算收完。"""
+    code, d = sina_symbol[2:], today()
+    m = _minutes_tencent(code, d)
+    if m.empty or not str(m["time"].iloc[-1]).startswith(d) or str(m["time"].iloc[-1])[11:16] < "15:00":
         return None
+    day = parse_tencent_daily(_tencent_kline(code, 3))
+    day = day[day["date"] == d]
+    if day.empty:
+        return None
+    b = day.iloc[-1]
+    return {"date": d, "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"],
+            "volume": b["volume"], "amount": float(m["amount"].sum())}
+
+
+def _today_bar_sina(sina_symbol: str) -> dict | None:
+    d = today()
+    m = _retry(lambda: ak.stock_zh_a_minute(symbol=sina_symbol, period="1", adjust=""))
     m = m[m["day"].astype(str).str.startswith(d)]
     if m.empty or str(m["day"].iloc[-1])[11:16] < "15:00":
         return None
@@ -113,16 +216,47 @@ def today_bar_from_minutes(sina_symbol: str) -> dict | None:
             "close": m["close"].iloc[-1], "volume": m["volume"].sum(), "amount": m["amount"].sum()}
 
 
+def today_bar_from_minutes(sina_symbol: str) -> dict | None:
+    """收盘后补今天的日K。新浪日K要到 16:30 左右才更新，腾讯和分钟线 15:00 收盘后马上就有。
+
+    只有拿到完整的一天（分钟线最后一根是 15:00）才返回，盘中不合成半截K线。腾讯优先，新浪分钟线备用。
+    """
+    for source in (_today_bar_tencent, _today_bar_sina):
+        try:
+            bar = source(sina_symbol)
+        except Exception:
+            bar = None
+        if bar:
+            return bar
+    return None
+
+
 def _with_today_bar(df: pd.DataFrame, sina_symbol: str) -> pd.DataFrame:
-    """收盘后（15:01 起）日K还没有今天那根，就用分钟线补上。"""
+    """收盘后（15:01 起）日K还没有今天那根，就补上。"""
     if df.empty or df["date"].iloc[-1] >= today() or now().time() < dt.time(15, 1):
         return df
     bar = today_bar_from_minutes(sina_symbol)
     return pd.concat([df, pd.DataFrame([bar])], ignore_index=True) if bar else df
 
 
+def factor_from_tencent(raw_rows: list, qfq_rows: list, since: str) -> float | None:
+    """since 当天（或之后第一个交易日）的 前复权收盘 / 不复权收盘。两边对不上日期返回 None。"""
+    raw = {r[0]: float(r[2]) for r in raw_rows if r[0] >= since}
+    qfq = {r[0]: float(r[2]) for r in qfq_rows if r[0] >= since}
+    both = sorted(set(raw) & set(qfq))
+    if not both or both[0] != min(raw):
+        return None
+    return qfq[both[0]] / raw[both[0]]
+
+
 def exright_factor(code: str, since: str) -> float:
-    """since 之后发生的分红送转累计因子（<1 表示除过权）。since 当天的 前复权价/不复权价。"""
+    """since 之后发生的分红送转累计因子（<1 表示除过权）。since 当天的 前复权价/不复权价。腾讯优先，新浪备用。"""
+    try:
+        f = factor_from_tencent(_tencent_kline(code, 640), _tencent_kline(code, 640, "qfq"), since)
+        if f is not None:
+            return f
+    except Exception:
+        pass
     start = since.replace("-", "")
     end = now().strftime("%Y%m%d")
     sym = _sina_symbol(code)
@@ -147,6 +281,31 @@ def _minutes_sina(code: str, d: str) -> pd.DataFrame:
     return df.rename(columns={"day": "time"})
 
 
+def parse_tencent_minutes(lines: list, date: str) -> pd.DataFrame:
+    """腾讯分时 'HHMM 价格 累计量(手) 累计额(元)' → 每分钟 close / volume(股) / amount(元)。
+
+    只留 15:00 及以前（腾讯会把主板一直补到 15:30）。累计值相减得到每分钟的量和额。
+    """
+    rows, prev_v, prev_a = [], 0.0, 0.0
+    for line in lines:
+        hhmm, price, vol, amt = str(line).split()[:4]
+        if hhmm > "1500":
+            continue
+        v, a = float(vol) * 100, float(amt)
+        rows.append({"time": f"{date} {hhmm[:2]}:{hhmm[2:]}:00", "close": float(price),
+                     "volume": v - prev_v, "amount": a - prev_a})
+        prev_v, prev_a = v, a
+    return pd.DataFrame(rows, columns=["time", "close", "volume", "amount"])
+
+
+def _minutes_tencent(code: str, d: str) -> pd.DataFrame:
+    sym = _sina_symbol(code)
+    r = requests.get(f"{TX_BASE}/minute/query?code={sym}", timeout=REQUEST_TIMEOUT, headers=TX_HEADERS)
+    r.raise_for_status()
+    x = r.json()["data"][sym]["data"]
+    return parse_tencent_minutes(x["data"], _ymd(str(x["date"])))
+
+
 def _minutes_em(code: str, d: str) -> pd.DataFrame:
     df = _retry(lambda: ak.stock_zh_a_hist_min_em(symbol=code, period="1", start_date=f"{d} 09:30:00",
                                                    end_date=f"{d} 15:00:00", adjust=""))
@@ -156,13 +315,14 @@ def _minutes_em(code: str, d: str) -> pd.DataFrame:
 
 
 def today_minutes(code: str) -> pd.DataFrame:
-    """当天1分钟线，volume 单位统一为股。新浪优先；新浪出错或延迟超过 MAX_LAG 就试东财，取更新的那份。
+    """当天1分钟线，volume 单位统一为股。腾讯优先；出错或延迟超过 MAX_LAG 就依次试新浪、东财，取最新的那份。
 
+    （新浪分钟线和东财从服务器经常连不上，每个要超时重试一分多钟，所以放在后面。）
     没有数据（停牌等）返回空表。用 minutes_lag() 看数据新不新鲜。
     """
     d = today()
     best = pd.DataFrame(columns=["time", "close", "volume", "amount"])
-    for source in (_minutes_sina, _minutes_em):
+    for source in (_minutes_tencent, _minutes_sina, _minutes_em):
         try:
             df = source(code, d)
         except Exception:
@@ -177,16 +337,79 @@ def today_minutes(code: str) -> pd.DataFrame:
     return best
 
 
+# 东财数据中心「主要指标」（服务器连得上）→ 同花顺财务摘要的列名和写法。体检、收盘简报都按同花顺的列来读，
+# 口径一样：年初至今累计，净利润是归母净利润，净资产收益率是加权 ROE。
+EM_DATACENTER = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+EM_FIN_FIELDS = [
+    ("净利润", "PARENTNETPROFIT", "amount"), ("净利润同比增长率", "PARENTNETPROFITTZ", "pct"),
+    ("扣非净利润", "KCFJCXSYJLR", "amount"), ("扣非净利润同比增长率", "KCFJCXSYJLRTZ", "pct"),
+    ("营业总收入", "TOTALOPERATEREVE", "amount"), ("营业总收入同比增长率", "TOTALOPERATEREVETZ", "pct"),
+    ("基本每股收益", "EPSJB", "num"), ("每股经营现金流", "MGJYXJJE", "num"),
+    ("销售净利率", "XSJLL", "pct"), ("销售毛利率", "XSMLL", "pct"), ("净资产收益率", "ROEJQ", "pct"),
+    ("存货周转率", "CHZZL", "num"), ("流动比率", "LD", "num"), ("资产负债率", "ZCFZL", "pct"),
+]
+
+
+def _em_value(v, kind: str) -> str:
+    """数字 → 同花顺的写法：'7759.20万'、'-2.97%'、'0.43'；缺的值写 '--'（体检会跳过这一项，不会当成 0）。"""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return "--"
+    if v != v:  # NaN
+        return "--"
+    if kind == "pct":
+        return f"{v:.2f}%"
+    if kind == "amount":
+        for unit, div in (("亿", 1e8), ("万", 1e4)):
+            if abs(v) >= div:
+                return f"{v / div:.2f}{unit}"
+        return f"{v:.2f}"
+    return str(round(v, 4))
+
+
+def parse_em_financials(rows: list[dict]) -> pd.DataFrame:
+    recs = [{"报告期": str(x["REPORT_DATE"])[:10], **{col: _em_value(x.get(key), kind) for col, key, kind in EM_FIN_FIELDS}}
+            for x in rows if x.get("REPORT_DATE")]
+    if not recs:
+        return pd.DataFrame(columns=["报告期"] + [col for col, _, _ in EM_FIN_FIELDS])
+    return pd.DataFrame(recs).drop_duplicates("报告期").sort_values("报告期").reset_index(drop=True)
+
+
+def _financials_em(code: str) -> pd.DataFrame:
+    params = {"reportName": "RPT_F10_FINANCE_MAINFINADATA", "columns": "ALL", "quoteColumns": "",
+              "filter": f'(SECUCODE="{code}.{_sina_symbol(code)[:2].upper()}")', "pageNumber": 1, "pageSize": 24,
+              "sortTypes": -1, "sortColumns": "REPORT_DATE", "source": "HSF10", "client": "PC"}
+
+    def fetch():
+        r = requests.get(EM_DATACENTER, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=REQUEST_TIMEOUT)
+        r.raise_for_status()
+        return parse_em_financials((r.json().get("result") or {}).get("data") or [])
+    return _retry(fetch, tries=2, wait=2)
+
+
+def _financials_ths(code: str) -> pd.DataFrame | None:
+    if not _host_reachable("basic.10jqka.com.cn"):
+        return None
+    return _retry(lambda: ak.stock_financial_abstract_ths(symbol=code, indicator="按报告期"))
+
+
 def financial_abstract(code: str) -> pd.DataFrame | None:
-    """同花顺财务摘要（按报告期）。一个季度才更新一次，按天缓存；拿不到返回 None。"""
+    """财务摘要（按报告期，同花顺的列名和写法）。先东财数据中心，再同花顺；一个季度才更新一次，按天缓存；
+    都拿不到先用旧缓存，没有缓存返回 None。"""
     cache = CALENDAR_CACHE.parent / "financials" / f"{code}.json"
     if cache.exists():
         saved = json.loads(cache.read_text())
         if saved["date"] == today():
             return pd.DataFrame(saved["rows"])
-    try:
-        df = _retry(lambda: ak.stock_financial_abstract_ths(symbol=code, indicator="按报告期"))
-    except Exception:
+    for fetch in (_financials_em, _financials_ths):
+        try:
+            df = fetch(code)
+        except Exception:
+            continue
+        if df is not None and not df.empty:
+            break
+    else:
         return pd.DataFrame(json.loads(cache.read_text())["rows"]) if cache.exists() else None
     df = df.astype(str)
     cache.parent.mkdir(parents=True, exist_ok=True)

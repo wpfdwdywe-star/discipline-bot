@@ -612,6 +612,7 @@ def _raw_minutes(day, last="15:00"):
 
 
 def test_today_bar_synthesized_after_close(monkeypatch):
+    monkeypatch.setattr(data, "_today_bar_tencent", lambda s: None)  # 只测新浪分钟线这条路，不去连腾讯
     import datetime as dt
     monkeypatch.setattr(data, "today", lambda: "2026-10-26")
     monkeypatch.setattr(data, "now", lambda: dt.datetime(2026, 10, 26, 15, 31, tzinfo=data.TZ))
@@ -623,6 +624,7 @@ def test_today_bar_synthesized_after_close(monkeypatch):
 
 
 def test_no_synthetic_bar_during_session_or_incomplete_day(monkeypatch):
+    monkeypatch.setattr(data, "_today_bar_tencent", lambda s: None)  # 只测新浪分钟线这条路，不去连腾讯
     import datetime as dt
     monkeypatch.setattr(data, "today", lambda: "2026-10-26")
     monkeypatch.setattr(data.ak, "stock_zh_a_minute", lambda **kw: _raw_minutes("2026-10-26", last="14:30"))
