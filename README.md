@@ -79,7 +79,7 @@
 
 需要 **Python 3.10+** 和一个 **PushPlus token**：打开 [pushplus.plus](https://www.pushplus.plus)，微信扫码登录，关注公众号，在"一对一推送"页面复制 token。
 
-用 iPhone 的话可以改用 **Bark**：App Store 搜「Bark」装上（免费，不用注册），机器人装好后在面板「手机提醒设置」里粘贴 Bark 首页的示例网址，再点「测试强提醒」。填了 Bark 就只推 Bark，不再走微信：有的服务器连不上 PushPlus 和 Server酱（2026-12 实测）。
+用 iPhone 的话可以改用 **Bark**：App Store 搜「Bark」装上（免费，不用注册），机器人装好后，在 Bark 首页「使用示例」里点「复制」，整段粘贴到面板「手机提醒设置」里保存，再点「测试强提醒」。填了 Bark 就只推 Bark，不再走微信：有的服务器连不上 PushPlus 和 Server酱（2026-12 实测）。
 
 ### 方式一：云服务器（推荐）
 

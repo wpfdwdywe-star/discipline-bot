@@ -47,9 +47,15 @@ def settings() -> dict:
 
 
 def bark_target(raw: str) -> tuple[str, str] | None:
-    """面板里填的 Bark：key 本身，或者 Bark App 首页复制的整条网址（https://api.day.app/<key>/推送内容）。
+    """面板里填的 Bark：key 本身、整条网址（https://api.day.app/<key>/推送内容），
+    或者 Bark App 首页「使用示例」点「复制」得到的整行 curl 命令（2026-12 版 Bark 复制出来就是这个）。
     返回 (服务器, key)；认不出来返回 None。"""
     raw = (raw or "").strip()
+    if body_key := re.search(r'"device_key"\s*:\s*"([A-Za-z0-9_-]{6,64})"', raw):  # JSON 示例：key 在请求体里
+        host = re.search(r"https?://[^/\s'\"<>]+", raw)
+        return (host.group(0) if host else BARK_SERVER), body_key.group(1)
+    if url := re.search(r"https?://[^\s'\"<>]+", raw):  # 一段文字里有网址就只看网址：curl 命令、带引号都行
+        raw = url.group(0)
     if "/" not in raw:
         server, key = BARK_SERVER, raw
     else:

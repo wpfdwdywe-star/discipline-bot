@@ -902,7 +902,14 @@ def test_bark_key_accepts_the_copied_url_or_bare_key():
     assert t(" https://api.day.app/TestKey123/这里改成你自己的推送内容 ") == ("https://api.day.app", "TestKey123")
     assert t("api.day.app/TestKey123") == ("https://api.day.app", "TestKey123")
     assert t("https://bark.example.com:8080/TestKey123/") == ("https://bark.example.com:8080", "TestKey123")
-    assert all(t(x) is None for x in ["", "   ", "https://api.day.app/", "不是 key", "ftp://x/TestKey123", "abc"])
+    # 2026-12 版 Bark：首页「使用示例」点「复制」拿到的是一整行 curl，原样粘进来也要认
+    assert t("curl -X GET 'https://api.day.app/TestKey123/title/body?group=example&ttl=600'") == \
+        ("https://api.day.app", "TestKey123")
+    assert t("curl -X POST -H 'Content-Type: application/json; charset=utf-8' "
+             "-d '{\"device_key\": \"TestKey123\", \"title\": \"title\"}' 'https://api.day.app/push'") == \
+        ("https://api.day.app", "TestKey123")                                   # JSON 示例：key 在请求体里
+    assert all(t(x) is None for x in ["", "   ", "https://api.day.app/", "不是 key", "ftp://x/TestKey123", "abc",
+                                       "curl -X POST 'https://api.day.app/push'"])
 
 
 # ---------- 分控台 ----------
@@ -1093,7 +1100,8 @@ def test_main_and_friend_each_fill_their_own_bark(multi, monkeypatch):
     assert url == "https://api.day.app/push" and j["device_key"] == "MainKey001" and j["level"] == "critical"
     assert json.loads(app.notify.CONFIG.read_text()) == {"password": "main-pass", "pushplus_token": "MAIN-TOKEN"}  # config.json 不动
 
-    c.post("/api/settings", json={"bark_key": "FriendKey01"}, headers=fa)
+    c.post("/api/settings", json={"bark_key": "curl -X GET 'https://api.day.app/FriendKey01/title/body?ttl=600'"},
+           headers=fa)                                                          # Bark「复制」出来的整行 curl
     c.post("/api/test-alert", headers=fa)
     assert sent[-1][1]["device_key"] == "FriendKey01"
     assert [t["has_bark"] for t in tenants.overview()] == [True]

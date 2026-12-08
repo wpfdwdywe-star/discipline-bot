@@ -234,7 +234,7 @@ def save_settings():
     if "bark_key" in j:
         values["bark_key"] = str(j["bark_key"] or "").strip()  # 填空 = 不用 Bark，回到微信推送
         if values["bark_key"] and not notify.bark_target(values["bark_key"]):
-            raise Refused("认不出这个 Bark 地址：打开 Bark App，把首页的示例网址整条复制过来（https://api.day.app/ 开头）")
+            raise Refused("认不出这个 Bark 地址：打开 Bark App，在首页「使用示例」里点「复制」，整段粘贴过来")
     tenants.save_settings(store.tenant(), values)
     return ok()
 
