@@ -161,6 +161,7 @@
       <input id="barkKey" placeholder="粘贴 Bark「使用示例」里复制的内容" style="width:300px">
       <button class="primary" onclick="saveBark()">保存</button>
       <button onclick="post('/api/test-alert').then(()=>toast('已发出测试强提醒，看看手机响没响'))">测试强提醒</button>
+      <button class="danger" id="barkOff" onclick="clearBark()" style="display:none">停用 Bark</button>
     </div>
     <div id="ppRow">
       <p class="muted">微信推送（PushPlus）：打开 <a href="https://www.pushplus.plus" target="_blank">pushplus.plus</a>
@@ -234,7 +235,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let found = null, alarmOn = false, audioCtx = null, pushplusPrompted = false;
+let found = null, alarmOn = false, audioCtx = null, pushplusPrompted = false, hasBark = false;
 
 async function api(url, opts) {
   const r = await fetch(url, opts);
@@ -269,10 +270,15 @@ async function refresh() {
   $('who').style.display = 'inline'; $('who').textContent = friend ? `分控台 · ${s.account}` : '主控台';
   $('ppRow').style.display = friend ? 'block' : 'none';  // 主控台的微信 token 在 config.json 里，不在面板改
   $('feedbackCard').style.display = friend ? 'block' : 'none';
+  hasBark = s.has_bark;
   $('barkState').textContent = s.has_bark ? '（已设置）' : '（还没设置）';
   $('barkState').style.color = s.has_bark ? 'var(--green)' : 'var(--red)';
+  $('barkOff').style.display = s.has_bark ? '' : 'none';
+  // 框里不回显已存的地址，所以写明：空着点保存不会清掉（2026-12-10 就是这样丢的）
+  $('barkKey').placeholder = s.has_bark ? '已设置，空着点保存不会清掉' : '粘贴 Bark「使用示例」里复制的内容';
   $('tokenState').textContent = s.has_token ? '（已设置）' : '（还没设置）';
   $('tokenState').style.color = s.has_token ? 'var(--green)' : 'var(--red)';
+  $('token').placeholder = s.has_token ? '已设置，空着点保存不会清掉' : 'PushPlus token';
   if (!friend && $('adminCard').style.display === 'none') { $('adminCard').style.display = 'block'; loadTenants(); }
   // 分控台每次打开页面提醒一次开通微信推送，直到点"已开通"（或已经填了 token / Bark）
   if (friend && !s.has_token && !s.has_bark && !s.pushplus_ack && !pushplusPrompted) {
@@ -533,14 +539,23 @@ async function ackPushplus() {
 
 async function saveBark() {
   const v = $('barkKey').value.trim();
+  if (!v) return toast(hasBark ? '框是空的，什么都没改，Bark 还在用。要换地址先粘贴新的' : '先在 Bark 首页「使用示例」里点「复制」，再粘贴到框里');
   try {
     await post('/api/settings', {bark_key: v}); $('barkKey').value = '';
-    toast(v ? '已保存，点「测试强提醒」看看手机响没响' : '已清掉 Bark，改回微信推送'); refresh();
+    toast('已保存，点「测试强提醒」看看手机响没响'); refresh();
   } catch (e) { toast(e.message); }
 }
 
+async function clearBark() {
+  if (!confirm('停用 Bark 后，推送改回走微信；服务器连不上微信的话，手机就什么都收不到了。\n\n确定停用？')) return;
+  try { await post('/api/settings', {clear: ['bark_key']}); toast('已停用 Bark'); refresh(); }
+  catch (e) { toast(e.message); }
+}
+
 async function saveToken() {
-  try { await post('/api/settings', {pushplus_token: $('token').value}); $('token').value = ''; toast('已保存'); refresh(); }
+  const v = $('token').value.trim();
+  if (!v) return toast('框是空的，什么都没改');
+  try { await post('/api/settings', {pushplus_token: v}); $('token').value = ''; toast('已保存'); refresh(); }
   catch (e) { toast(e.message); }
 }
 
