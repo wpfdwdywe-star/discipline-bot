@@ -1106,10 +1106,30 @@ def test_main_and_friend_each_fill_their_own_bark(multi, monkeypatch):
     assert sent[-1][1]["device_key"] == "FriendKey01"
     assert [t["has_bark"] for t in tenants.overview()] == [True]
 
-    c.post("/api/settings", json={"bark_key": ""}, headers=ma)                    # 清掉：主控台回到微信推送
+    r = c.post("/api/settings", json={"bark_key": ""}, headers=ma)                # 空框点保存：什么都不改
+    assert r.status_code == 400 and "停用 Bark" in r.get_json()["error"]
+    assert c.get("/api/state", headers=ma).get_json()["has_bark"] is True
+    c.post("/api/settings", json={"clear": ["bark_key"]}, headers=ma)             # 点「停用 Bark」：主控台回到微信推送
     c.post("/api/test-alert", headers=ma)
     url, j = sent[-1]
     assert url == "https://www.pushplus.plus/send" and j["token"] == "MAIN-TOKEN"
+
+
+def test_empty_box_save_never_wipes_saved_push_settings(multi):
+    """2026-12-10：框里不回显已存的 Bark 地址，空着点了「保存」，Bark 被清掉，之后的推送全没发出去。"""
+    c, friend, auth = multi
+    fa = auth(friend["id"], friend["password"])
+    c.post("/api/settings", json={"pushplus_token": "FRIEND-TOKEN", "bark_key": "FriendKey01"}, headers=fa)
+    for empty in ({"bark_key": ""}, {"bark_key": "   "}, {"bark_key": None}, {"pushplus_token": ""},
+                  {"bark_key": "", "pushplus_ack": True}):
+        assert c.post("/api/settings", json=empty, headers=fa).status_code == 400
+    st = c.get("/api/state", headers=fa).get_json()
+    assert st["has_bark"] is True and st["has_token"] is True and st["pushplus_ack"] is False  # 被拒的请求一项都没写
+    c.post("/api/settings", json={"clear": "pushplus_token"}, headers=fa)          # 只停用点名的那一项
+    st = c.get("/api/state", headers=fa).get_json()
+    assert st["has_bark"] is True and st["has_token"] is False
+    c.post("/api/settings", json={"clear": ["bark_key", "password"]}, headers=fa)  # 不认识的项不管
+    assert c.get("/api/state", headers=fa).get_json()["has_bark"] is False
 
 
 

@@ -223,18 +223,30 @@ def admin_action(tid, action):
 
 # ---------------- 推送设置（主控台、分控台各填各的）和分控台意见 ----------------
 
+EMPTY_SAVE = {
+    "bark_key": "框是空的，什么都没改。要换 Bark 地址就先粘贴新的；要停用 Bark 请点「停用 Bark」。",
+    "pushplus_token": "框是空的，什么都没改。要换 token 就先粘贴新的。",
+}
+
+
 @app.post("/api/settings")
 def save_settings():
-    """只改传了的项：单独点"已开通"不会把已经填好的 token 清掉。"""
+    """只改传了的项：单独点"已开通"不会把已经填好的 token 清掉。
+    框是空的点保存也不改（2026-12-10 主控台的 Bark 就是这样被清掉的）；要停用得明确传 clear，面板上是「停用 Bark」按钮。"""
     j, values = request.json or {}, {}
-    if "pushplus_token" in j:
-        values["pushplus_token"] = j["pushplus_token"].strip()
+    clear = j.get("clear") or []
+    clear = [clear] if isinstance(clear, str) else clear
+    for key in EMPTY_SAVE:
+        if key in clear:
+            values[key] = ""
+        elif key in j:
+            values[key] = str(j[key] or "").strip()
+            if not values[key]:
+                raise Refused(EMPTY_SAVE[key])
+    if values.get("bark_key") and not notify.bark_target(values["bark_key"]):
+        raise Refused("认不出这个 Bark 地址：打开 Bark App，在首页「使用示例」里点「复制」，整段粘贴过来")
     if j.get("pushplus_ack"):
         values["pushplus_ack"] = True
-    if "bark_key" in j:
-        values["bark_key"] = str(j["bark_key"] or "").strip()  # 填空 = 不用 Bark，回到微信推送
-        if values["bark_key"] and not notify.bark_target(values["bark_key"]):
-            raise Refused("认不出这个 Bark 地址：打开 Bark App，在首页「使用示例」里点「复制」，整段粘贴过来")
     tenants.save_settings(store.tenant(), values)
     return ok()
 
